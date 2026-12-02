@@ -386,6 +386,28 @@ class Serial
 		void RxCpltCallback(void);
 
 		/**
+		 * @brief Handle one completed interrupt-driven UART byte and optionally observe it.
+		 * @details Call this overload from the UART receive-complete interrupt handler. It first
+		 *          attempts to append the received byte to the stream RX buffer. It then invokes
+		 *          @p onRxByteReceived, if provided, with the received byte and the result of that
+		 *          append attempt. Finally, it re-arms interrupt-driven reception for the next byte.
+		 *          The observer is intended for short, time-critical bookkeeping such as recognizing
+		 *          a frame delimiter and recording its arrival tick. Command parsing and other
+		 *          lengthy work should be done outside the interrupt handler.
+		 * @param onRxByteReceived Optional callback receiving the byte and whether it was stored in the
+		 *                    RX buffer. A null callback skips observation while still storing the
+		 *                    byte and re-arming reception.
+		 * @param[in] byte The byte just received. Supplied to @p onRxByteReceived.
+		 * @param[in] queued True if the byte was appended to the stream RX buffer, false if it could
+		 *                   not be stored, for example because the buffer was full. Supplied to
+		 *                   @p onRxByteReceived.
+		 * @note This function and @p onRxByteReceived run in interrupt context. The callback must be
+		 *       short, non-blocking, and safe to call from an interrupt. If @p queued is false,
+		 *       the observed byte is not available later through the stream RX buffer.
+		 */
+		void RxCpltCallback(void (*onRxByteReceived)(char byte, bool queued));
+
+		/**
 		 * @brief Search the RX stream for a byte sequence.
 		 *
 		 * Consumes bytes from the RX buffer until:
@@ -462,6 +484,30 @@ class Serial
 		 * - ::PROGRAM_MODE_DMA: not implemented (returns 0 and sets ::errorMessage).
 		 */
 		uint16_t write(uint8_t* data, uint16_t length);
+
+		/**
+		 * @brief Check whether a direct UART transfer can start now.
+		 * @details This is a readiness check only; it does not reserve the UART or start a
+		 *          transfer. The UART and this Serial object's TX state must be idle,
+		 *          the stream TX queue must be empty, and the TX mode must be
+		 *          ::PROGRAM_MODE_BLOCK or ::PROGRAM_MODE_INTERRUPT.
+		 * @return true if a direct transfer can be attempted now; otherwise false.
+		 */
+		bool isDirectTxReady();
+
+		/**
+		 * @brief Try to start a UART transfer without queueing the data.
+		 * @details If isDirectTxReady() is false, this call returns immediately.
+		 *          In ::PROGRAM_MODE_BLOCK, it waits for the transfer to finish or for
+		 *          the configured timeout. In ::PROGRAM_MODE_INTERRUPT, it starts the
+		 *          transfer asynchronously. The call never enqueues the data or retries.
+		 * @param data Bytes to transmit. The memory must remain valid until transmission completes.
+		 * @param length Number of bytes to transmit; zero is rejected.
+		 * @return true if the blocking transfer completed or HAL started the interrupt transfer.
+		 *         Returns false if the request was rejected or the blocking transfer failed.
+		 * @note Call from the same foreground context as write().
+		 */
+		bool tryTransmitImmediately(uint8_t* data, uint16_t length);
 
 		/**
 		 * @brief Print a null-terminated C-string.
@@ -607,7 +653,7 @@ class Serial
 		char _rxBuffer;
 
 		/// @brief Number of bytes currently being transmitted by HAL (interrupt TX).
-		volatile uint16_t _txBufferSize2Transmitting;
+		volatile uint16_t _txBufferSize2Transmitting = 0;
 
 		/// @brief Timeout used for blocking operations and helper methods (ms).
 		unsigned long _timeout;

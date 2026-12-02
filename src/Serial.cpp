@@ -533,13 +533,39 @@ uint16_t Serial::write(uint8_t* data, uint16_t length)
   return length;
 }
 
+bool Serial::isDirectTxReady()
+{
+  // Direct TX is available in blocking and interrupt modes.
+  const bool supportedMode = _txMode == PROGRAM_MODE_BLOCK || _txMode == PROGRAM_MODE_INTERRUPT;
+  // Require both HAL and this class's transfer bookkeeping to be idle; HAL readiness
+  // alone does not tell us whether bytes from the stream queue are waiting.
+  return _huart && stream && supportedMode &&
+         _huart->gState == HAL_UART_STATE_READY && _txBufferSize2Transmitting == 0 &&
+         // Keep direct bytes behind all previously queued output by refusing to bypass it.
+         stream->availableTx() == 0;
+}
+
+bool Serial::tryTransmitImmediately(uint8_t* data, uint16_t length)
+{
+  // Reject invalid input and recheck idleness immediately before submitting to HAL.
+  if(!data || length == 0 || !isDirectTxReady()) return false;
+
+  // In blocking mode write() calls HAL directly and waits for completion or timeout.
+  if(_txMode == PROGRAM_MODE_BLOCK)
+    return write(data, length) == length;
+
+  // HAL retains the buffer pointer and transmits asynchronously using UART interrupts.
+  return HAL_UART_Transmit_IT(_huart, data, length) == HAL_OK;
+}
+
 // --------------------------------------------------------------------------
 // Interrupts callback functions:
 
 void Serial::TxCpltCallback(void)
 {   
-  // remove the bytes we just sent
-  stream->removeFrontTxBuffer(_txBufferSize2Transmitting);
+  // A direct transfer did not consume bytes from the queue.
+  if(_txBufferSize2Transmitting != 0)
+    stream->removeFrontTxBuffer(_txBufferSize2Transmitting);
 
   _txBufferSize2Transmitting = 0;
 
@@ -552,7 +578,13 @@ void Serial::TxCpltCallback(void)
 
 void Serial::RxCpltCallback(void)
 {
-  stream->pushBackRxBuffer(&_rxBuffer, 1);
+  RxCpltCallback(nullptr);
+}
+
+void Serial::RxCpltCallback(void (*onRxByteReceived)(char byte, bool queued))
+{
+  const bool queued = stream->pushBackRxBuffer(&_rxBuffer, 1);
+  if(onRxByteReceived) onRxByteReceived(_rxBuffer, queued);
   HAL_UART_Receive_IT(_huart, (uint8_t*)&_rxBuffer, 1);
 }
 
